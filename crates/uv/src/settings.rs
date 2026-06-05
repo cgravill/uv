@@ -4482,6 +4482,7 @@ pub(crate) struct AuthLoginSettings {
     pub(crate) issuer: Option<url::Url>,
     pub(crate) client_id: Option<String>,
     pub(crate) scope: Option<String>,
+    pub(crate) device_code: bool,
 }
 
 impl AuthLoginSettings {
@@ -4522,6 +4523,7 @@ impl AuthLoginSettings {
             scope: args
                 .scope
                 .or(index_oidc.as_ref().and_then(|c| c.scope.clone())),
+            device_code: args.device_code,
         }
     }
 }

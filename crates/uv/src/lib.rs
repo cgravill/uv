@@ -533,6 +533,7 @@ async fn run(cli: Cli) -> Result<ExitStatus> {
                 args.issuer,
                 args.client_id,
                 args.scope,
+                args.device_code,
                 client_builder,
                 printer,
                 globals.preview,

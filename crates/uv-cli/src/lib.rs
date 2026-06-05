@@ -6804,6 +6804,17 @@ pub struct AuthLoginArgs {
     /// Different providers require different scopes.
     #[arg(long)]
     pub scope: Option<String>,
+
+    /// Force the OAuth2 Device Authorization Grant (RFC 8628) flow.
+    ///
+    /// By default, `uv auth login` uses the Authorization Code flow with PKCE when
+    /// the provider advertises an `authorization_endpoint`, because that flow lets
+    /// the browser carry session/device claims (e.g., for Entra Conditional Access
+    /// policies that require managed devices). Pass `--device-code` to override and
+    /// use the device flow, which is the right choice on headless hosts (CI, SSH
+    /// sessions) where no local browser is available.
+    #[arg(long, conflicts_with = "username", conflicts_with = "password", conflicts_with = "token")]
+    pub device_code: bool,
 }
 
 #[derive(Args)]

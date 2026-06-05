@@ -67,6 +67,10 @@ pub struct OidcConfig {
 pub struct OidcDiscoveryDocument {
     /// The issuer identifier.
     pub issuer: String,
+    /// The authorization endpoint (RFC 6749) used by the Authorization Code flow.
+    /// Optional because some providers only advertise device authorization.
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
     /// The device authorization endpoint (RFC 8628).
     pub device_authorization_endpoint: String,
     /// The token endpoint.
@@ -134,8 +138,16 @@ pub enum OidcError {
     TokenExpired,
     #[error("Authorization denied by user")]
     AccessDenied,
+    #[error("Authorization code flow failed: {0}")]
+    AuthorizationCodeFailed(String),
+    #[error("Authorization code flow timed out waiting for browser callback")]
+    CallbackTimeout,
+    #[error("Authorization code flow not supported: provider did not advertise `authorization_endpoint`")]
+    AuthorizationCodeUnsupported,
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 fn default_interval() -> u64 {
@@ -362,6 +374,272 @@ pub async fn poll_for_token(
             }
         }
     }
+}
+
+/// Bound localhost listener waiting for the browser's redirect after authorization.
+///
+/// Returned by [`start_authorization_code_flow`]; the caller is expected to open the
+/// associated `authorize_url` in a browser and then call [`Self::wait_for_code`] to
+/// receive the authorization code delivered by the browser at the redirect URI.
+pub struct AuthorizationCodeListener {
+    listener: tokio::net::TcpListener,
+    expected_state: String,
+    timeout: Duration,
+}
+
+impl AuthorizationCodeListener {
+    /// The `redirect_uri` registered with the authorize request
+    /// (`http://localhost:PORT/`).
+    ///
+    /// Uses the hostname `localhost` rather than `127.0.0.1` because Microsoft Entra
+    /// explicitly rejects `127.0.0.1` as a loopback redirect URI even though they are
+    /// otherwise equivalent — Entra only applies its "any port on a loopback" rule to
+    /// the literal hostname `localhost`. See
+    /// <https://learn.microsoft.com/entra/identity-platform/reply-url>.
+    pub fn redirect_uri(&self) -> String {
+        format!(
+            "http://localhost:{}/",
+            self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+        )
+    }
+
+    /// Accept one HTTP request from the browser, parse the redirect, and return the
+    /// authorization code. Validates the `state` parameter to prevent CSRF.
+    ///
+    /// Sends a fixed HTML response so the browser tab shows a helpful "you can close
+    /// this" message rather than an error.
+    pub async fn wait_for_code(self) -> Result<String, OidcError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let accept = tokio::time::timeout(self.timeout, self.listener.accept())
+            .await
+            .map_err(|_| OidcError::CallbackTimeout)?;
+
+        let (mut stream, _peer) = accept?;
+
+        // Read until we have the full request line (we only need the GET line).
+        let mut buf = [0u8; 4096];
+        let mut total = 0usize;
+        let request_line = loop {
+            let n = stream.read(&mut buf[total..]).await?;
+            if n == 0 {
+                break std::str::from_utf8(&buf[..total])
+                    .ok()
+                    .and_then(|s| s.lines().next())
+                    .map(|s| s.to_string());
+            }
+            total += n;
+            if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+                if let Some(line) = s.lines().next() {
+                    if s.contains("\r\n") || total >= buf.len() {
+                        break Some(line.to_string());
+                    }
+                }
+            }
+            if total >= buf.len() {
+                break None;
+            }
+        };
+
+        // Parse `GET /?code=...&state=... HTTP/1.1`
+        let request_line = request_line.ok_or_else(|| {
+            OidcError::AuthorizationCodeFailed("empty request from browser".into())
+        })?;
+        let path_and_query = request_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| OidcError::AuthorizationCodeFailed("malformed request line".into()))?;
+
+        // Construct a dummy base so url::Url can parse the path+query.
+        let parsed = Url::parse("http://localhost/")
+            .and_then(|base| base.join(path_and_query))
+            .map_err(|err| {
+                OidcError::AuthorizationCodeFailed(format!("invalid callback URL: {err}"))
+            })?;
+
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        let mut error_description = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                "error_description" => error_description = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+
+        let (status_line, body) = if let Some(err) = error.as_deref() {
+            let msg = error_description.as_deref().unwrap_or(err);
+            (
+                "HTTP/1.1 400 Bad Request",
+                format!(
+                    "<html><body><h1>Authentication failed</h1><p>{msg}</p>\
+                    <p>You can close this tab.</p></body></html>"
+                ),
+            )
+        } else if code.is_some() {
+            (
+                "HTTP/1.1 200 OK",
+                "<html><body><h1>Authentication successful</h1>\
+                <p>You can close this tab and return to the terminal.</p></body></html>"
+                    .to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 400 Bad Request",
+                "<html><body><h1>Missing authorization code</h1></body></html>".to_string(),
+            )
+        };
+
+        let response = format!(
+            "{status_line}\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+
+        if let Some(err) = error {
+            if err == "access_denied" {
+                return Err(OidcError::AccessDenied);
+            }
+            let description = error_description.unwrap_or(err);
+            return Err(OidcError::AuthorizationCodeFailed(description));
+        }
+
+        if state.as_deref() != Some(self.expected_state.as_str()) {
+            return Err(OidcError::AuthorizationCodeFailed(
+                "state parameter mismatch (possible CSRF)".into(),
+            ));
+        }
+
+        code.ok_or_else(|| {
+            OidcError::AuthorizationCodeFailed("no `code` in callback".into())
+        })
+    }
+}
+
+/// Start the Authorization Code flow with PKCE (RFC 6749 + RFC 7636).
+///
+/// Binds a `TcpListener` on `127.0.0.1` with an OS-assigned port, generates a CSRF
+/// `state` value, and builds the authorize URL the caller should open in a browser.
+/// The returned [`AuthorizationCodeListener`] is consumed by
+/// [`AuthorizationCodeListener::wait_for_code`] once the user has authenticated.
+///
+/// Fails with [`OidcError::AuthorizationCodeUnsupported`] if the discovery document
+/// does not advertise `authorization_endpoint`.
+pub async fn start_authorization_code_flow(
+    base_url: &Url,
+    discovery: &OidcDiscoveryDocument,
+    pkce: &PkceChallenge,
+    client_id: Option<&str>,
+    scope: Option<&str>,
+) -> Result<(Url, AuthorizationCodeListener), OidcError> {
+    let authorize_endpoint = discovery
+        .authorization_endpoint
+        .as_deref()
+        .ok_or(OidcError::AuthorizationCodeUnsupported)?;
+    let authorize_url = resolve_endpoint(base_url, authorize_endpoint)?;
+    let client_id = client_id.unwrap_or(DEFAULT_CLIENT_ID);
+    let scope = scope.unwrap_or(DEFAULT_SCOPE);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    // Bind to 127.0.0.1 but advertise `localhost` to the provider — Entra rejects
+    // `127.0.0.1` literally even though it resolves to the same socket.
+    let redirect_uri = format!("http://localhost:{port}/");
+
+    let mut state_bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut state_bytes);
+    let state = BASE64_URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let mut url = authorize_url;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", scope)
+        .append_pair("state", &state)
+        .append_pair("code_challenge", &pkce.code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        // Entra-specific but harmless elsewhere: ask for refresh + the user's profile.
+        .append_pair("response_mode", "query");
+
+    debug!(
+        "Authorization code flow: listening on {redirect_uri}, authorize_url={url}, scope={scope}"
+    );
+
+    Ok((
+        url,
+        AuthorizationCodeListener {
+            listener,
+            expected_state: state,
+            timeout: Duration::from_secs(300),
+        },
+    ))
+}
+
+/// Exchange an authorization code for an access token (RFC 6749 Section 4.1.3).
+///
+/// Sends a POST to the `token_endpoint` from [`OidcDiscoveryDocument`] with the
+/// `authorization_code` grant, the code returned by the browser callback, the PKCE
+/// verifier, and the same `redirect_uri` used in the authorize request.
+pub async fn exchange_code_for_token(
+    client: &reqwest::Client,
+    base_url: &Url,
+    discovery: &OidcDiscoveryDocument,
+    code: &str,
+    redirect_uri: &str,
+    pkce: &PkceChallenge,
+    client_id: Option<&str>,
+) -> Result<DeviceTokenResponse, OidcError> {
+    let endpoint = resolve_endpoint(base_url, &discovery.token_endpoint)?;
+    let client_id = client_id.unwrap_or(DEFAULT_CLIENT_ID);
+
+    debug!("Exchanging authorization code at {endpoint} with client_id={client_id}");
+
+    let response = client
+        .post(endpoint)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id),
+            ("code_verifier", &pkce.code_verifier),
+        ])
+        .send()
+        .await?;
+
+    let status = response.status();
+    let token_response: DeviceTokenResponse = response.json().await.map_err(|err| {
+        OidcError::AuthorizationCodeFailed(format!("Failed to parse token response: {err}"))
+    })?;
+
+    if let Some(err) = token_response.error.as_deref() {
+        let description = token_response
+            .error_description
+            .clone()
+            .unwrap_or_else(|| err.to_string());
+        if err == "access_denied" {
+            return Err(OidcError::AccessDenied);
+        }
+        return Err(OidcError::AuthorizationCodeFailed(description));
+    }
+
+    if !status.is_success() {
+        return Err(OidcError::AuthorizationCodeFailed(format!(
+            "token endpoint returned status {status}"
+        )));
+    }
+
+    Ok(token_response)
 }
 
 #[cfg(test)]
